@@ -5,6 +5,10 @@ import basicSsl from "@vitejs/plugin-basic-ssl";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { sourceMapGuardPlugin } from "./src/lib/sourcemap-guard.ts";
+import {
+  resolveClientSentryRelease,
+  resolveUploadSentryRelease,
+} from "./src/lib/sentry-release.ts";
 
 // The Sentry plugin also reads `.env.sentry-build-plugin` (gitignored) when its
 // factory runs. Load it first so credentials supplied in that file are visible
@@ -28,7 +32,26 @@ const sentryOrg = process.env.SENTRY_ORG ?? "vdeantoni";
 const sentryProject = process.env.SENTRY_PROJECT ?? "yava";
 const sentryAuthToken = process.env.SENTRY_AUTH_TOKEN;
 const sentryUrl = process.env.SENTRY_URL;
-const sentryRelease = process.env.SENTRY_RELEASE;
+// The internal diagnostic release is used ONLY for release creation and the
+// source-map upload below. It must never be embedded in the visitor bundle, so
+// the Sentry plugin's own release injection is switched off (`inject: false`).
+const sentryRelease = resolveUploadSentryRelease(process.env.SENTRY_RELEASE);
+
+// Gate the public tag against the internal one HERE, in Node, before Vite builds
+// `import.meta.env`. Vite's env loader copies every `VITE_*` variable from
+// process.env into `config.env` (process env wins over `.env` files), and the
+// client entry reads `import.meta.env.VITE_SENTRY_RELEASE`, so replacing the
+// raw candidate with the resolved value is what keeps the internal tag out of
+// `dist` while letting a valid distinct public tag reach the SDK. When the
+// public tag is missing/blank or collides with the internal tag this becomes
+// the empty string and `main.tsx` initializes Sentry without a release. Because
+// the resolved value depends only on `VITE_SENTRY_RELEASE`, two builds that
+// differ only in `SENTRY_RELEASE` emit byte-identical `dist`.
+const clientSentryRelease = resolveClientSentryRelease(
+  process.env.VITE_SENTRY_RELEASE,
+  sentryRelease,
+);
+process.env.VITE_SENTRY_RELEASE = clientSentryRelease ?? "";
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -46,9 +69,16 @@ export default defineConfig({
       telemetry: false,
       release: {
         // Explicit SENTRY_RELEASE wins; otherwise the plugin resolves the git
-        // HEAD SHA and injects the same name into the entry as
-        // window.SENTRY_RELEASE, which the Sentry SDK picks up for events.
+        // HEAD SHA for the upload release. This name is upload-only: the
+        // plugin must not inject it as `window.SENTRY_RELEASE` into the
+        // shipped entry (that injection used to leak the internal tag into
+        // the visitor-facing homepage script). Browser events get their tag
+        // from the gated VITE_SENTRY_RELEASE value exposed to main.tsx.
         name: sentryRelease,
+        // Never serialize the internal upload release into the bundle. The
+        // public release is passed to Sentry.init explicitly from the gated
+        // client env instead.
+        inject: false,
         // Commit association needs git/API calls the source-map verification
         // does not use; keep the build focused on the maps.
         setCommits: false,
